@@ -10,6 +10,7 @@ Uso:
   fafitalitilinux --doctor       muestra un diagnóstico
   fafitalitilinux --version      muestra la versión
 """
+import collections
 import copy
 import fcntl
 import glob
@@ -29,7 +30,7 @@ import urllib.request
 from pathlib import Path
 
 APP = "FafiTalitiLinux"
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 UPDATE_FILE = "fafitalitilinux.py"
 HOME = Path.home()
 CONFIG_DIR = HOME / ".config" / "fafitalitilinux"
@@ -49,8 +50,9 @@ BUTTON_CODES = {"left": "0xC0", "right": "0xC1", "middle": "0xC2"}  # solo modo 
 BUTTON_EVDEV = {"left": 272, "right": 273, "middle": 274}
 BUTTON_NAMES = [("left", "Izquierdo"), ("right", "Derecho"), ("middle", "Medio")]
 MOD_ORDER = ["SUPER", "CTRL", "ALT", "SHIFT"]
-MAX_CPS = 600
-PRESETS = [1, 10, 50, 100, 300, 600]
+MAX_CPS = 1000
+PRESETS = [1, 10, 100, 300, 600, 1000]
+MAX_BURST = 6  # clicks por escritura: lotes pequeños para no desbordar el buffer del compositor
 
 MOUSE_NAMES = {272: "Clic izquierdo", 273: "Clic derecho", 274: "Clic central",
                275: "Botón lateral (atrás)", 276: "Botón lateral (adelante)"}
@@ -258,18 +260,18 @@ class VirtualMouse:
         except Exception:
             os.close(self.fd)
             raise
+        syn = self._ev(self.EV_SYN, 0, 0)
+        self._pair = {b: (self._ev(self.EV_KEY, c, 1) + syn + self._ev(self.EV_KEY, c, 0) + syn)
+                      for b, c in self.BTN.items()}
         time.sleep(0.5)  # deja que el compositor detecte el dispositivo
 
     @staticmethod
     def _ev(etype, code, value):
         return struct.pack("llHHi", 0, 0, etype, code, value)
 
-    def click(self, button):
-        code = self.BTN[button]
-        syn = self._ev(self.EV_SYN, 0, 0)
-        os.write(self.fd, self._ev(self.EV_KEY, code, 1) + syn)
-        time.sleep(0.0002)
-        os.write(self.fd, self._ev(self.EV_KEY, code, 0) + syn)
+    def click(self, button, n=1):
+        """n clicks completos (pulsar + soltar) en una sola escritura al kernel."""
+        os.write(self.fd, self._pair[button] * n)
 
     def close(self):
         try:
@@ -388,30 +390,37 @@ def daemon(start=False):
             cfg = load_config()
             count = 0
             t0 = time.monotonic()
-            next_t = t0
+            win_t0, win_n = t0, 0   # ritmo: el click k toca en win_t0 + k/cps (se corrige solo)
             last_stat_t, last_stat_n, last_cfg_t = t0, 0, t0
             log(f"clicks: inicio a {cfg['cps']}/s botón {cfg['button']}")
             while st["click"] and not st["quit"]:
-                try:
-                    if mouse:
-                        mouse.click(cfg["button"])
-                    else:
-                        subprocess.run(["ydotool", "click", BUTTON_CODES[cfg["button"]]],
-                                       env=env, stdout=subprocess.DEVNULL,
-                                       stderr=subprocess.DEVNULL)
-                    count += 1
-                except BlockingIOError:
-                    pass
-                except OSError as e:
-                    log(f"clicks: error de escritura ({e}); modo compatible")
-                    mouse = None
-                next_t += 1.0 / cfg["cps"]
-                delay = next_t - time.monotonic()
-                if delay < -0.25:  # muy atrasado: no acumular una ráfaga enorme
-                    next_t = time.monotonic()
-                while delay > 0 and st["click"] and not st["quit"]:
-                    time.sleep(min(delay, 0.02))
-                    delay = next_t - time.monotonic()
+                now = time.monotonic()
+                cps = cfg["cps"]
+                due = int((now - win_t0) * cps) + 1 - win_n
+                if due > max(MAX_BURST, int(cps * 0.05)):  # muy atrasado: no soltar una ráfaga enorme
+                    win_t0, win_n, due = now, 0, 1
+                if due > 0:
+                    n = min(due, MAX_BURST)
+                    try:
+                        if mouse:
+                            mouse.click(cfg["button"], n)
+                        else:
+                            for _ in range(n):
+                                subprocess.run(["ydotool", "click", BUTTON_CODES[cfg["button"]]],
+                                               env=env, stdout=subprocess.DEVNULL,
+                                               stderr=subprocess.DEVNULL)
+                        count += n
+                    except BlockingIOError:
+                        pass
+                    except OSError as e:
+                        log(f"clicks: error de escritura ({e}); modo compatible")
+                        mouse = None
+                    win_n += n
+                    if due > n:
+                        time.sleep(0.0003)  # va atrasado: deja respirar al compositor
+                wait = win_n / cps - (time.monotonic() - win_t0)
+                if wait > 0:
+                    time.sleep(min(wait, 0.004))
                 now = time.monotonic()
                 if now - last_stat_t >= 0.5:
                     write_text(STATS_FILE, f"{count} {(count - last_stat_n) / (now - last_stat_t):.1f}")
@@ -419,7 +428,7 @@ def daemon(start=False):
                 if now - last_cfg_t >= 0.5:  # permite cambiar la velocidad en vivo
                     new = load_config()
                     if new["cps"] != cfg["cps"]:
-                        next_t = now
+                        win_t0, win_n = now, 0
                     cfg = new
                     last_cfg_t = now
             write_text(STATS_FILE, f"{count} 0")
@@ -708,6 +717,30 @@ def apply_hotkey(reload=True):
 
 
 # ---------------------------------------------------------------- diagnóstico
+def virtual_mouse_node():
+    for p in sorted(glob.glob("/sys/class/input/event*/device/name")):
+        if "FafiTalitiLinux" in read_text(Path(p)):
+            return "/dev/input/" + p.split("/")[4]
+    return None
+
+
+def debounce_status():
+    """¿Existe la regla de libinput que desactiva el antirrebote para el mouse virtual?"""
+    node = virtual_mouse_node()
+    if not node:
+        return "no pude comprobarlo (el mouse virtual no existe: ¿motor corriendo?)"
+    try:
+        out = subprocess.run(["libinput", "quirks", "list", node], capture_output=True,
+                             text=True, timeout=5).stdout
+    except FileNotFoundError:
+        return "no pude comprobarlo (falta el comando libinput)"
+    except Exception as e:  # noqa: BLE001
+        return f"no pude comprobarlo ({e})"
+    if "ModelBouncingKeys" in out:
+        return "regla instalada ✔ (si es nueva, cierra sesión y vuelve a entrar)"
+    return "SIN regla: ejecuta el instalador; sin ella libinput descarta clicks muy seguidos"
+
+
 def doctor():
     cfg = load_config()
     print(f"{APP} {VERSION}")
@@ -719,6 +752,7 @@ def doctor():
           if pid else "no está corriendo")
     print("Atajo en Hyprland :", verify_binding()[1])
     print("Detector directo  :", listener_status_text())
+    print("Antirrebote       :", debounce_status())
     try:
         import grp
         g = grp.getgrnam("input")
@@ -841,6 +875,13 @@ CSS = """
   box-shadow: none;
 }
 .root spinbutton button { background-image: none; color: #e8eaf2; box-shadow: none; }
+.testzone {
+  background-color: rgba(91, 141, 239, 0.12);
+  border: 1px dashed rgba(143, 176, 255, 0.6);
+  border-radius: 14px;
+  min-height: 84px;
+}
+.testzone label { font-size: 18px; font-weight: 700; }
 .title { font-size: 28px; font-weight: 800; }
 .section { font-size: 12px; font-weight: 800; letter-spacing: 2px; opacity: 0.75; }
 .bignum { font-size: 42px; font-weight: 800; color: #8fb0ff; }
@@ -942,6 +983,9 @@ def run_gui():
             self.hk = copy.deepcopy(self.cfg["hotkey"])  # atajo en edición
             self.capturing = False
             self.pending = None
+            self.test_times = collections.deque()
+            self.test_total = 0
+            self.test_peak = 0
 
             try:
                 ensure_daemon()
@@ -1105,6 +1149,32 @@ def run_gui():
             bottom.append(srow)
             grid.attach(bottom, 0, 2, 2, 1)
 
+            # ---------- zona de prueba
+            test = self._card()
+            test.append(self._section("Zona de prueba"))
+            hint = Gtk.Label(
+                label="Pon el mouse sobre este recuadro y activa los clicks con tu atajo: "
+                      "aquí ves cuántos clicks recibe de verdad el sistema.", xalign=0)
+            hint.set_wrap(True)
+            hint.add_css_class("dim-label")
+            test.append(hint)
+            zone = Gtk.Box()
+            zone.add_css_class("testzone")
+            self.test_lbl = Gtk.Label(label="Recibidos: 0")
+            self.test_lbl.set_hexpand(True)
+            self.test_lbl.set_vexpand(True)
+            zone.append(self.test_lbl)
+            zc = Gtk.GestureClick()
+            zc.set_button(0)
+            zc.connect("pressed", self.on_test_press)
+            zone.add_controller(zc)
+            test.append(zone)
+            reset = Gtk.Button(label="Reiniciar contador")
+            reset.add_css_class("fancy")
+            reset.connect("clicked", self.on_test_reset)
+            test.append(reset)
+            grid.attach(test, 0, 3, 2, 1)
+
             # ---------- actualizaciones
             upd = self._card()
             upd.append(self._section("Actualizaciones"))
@@ -1129,7 +1199,7 @@ def run_gui():
             self.upd_lbl.add_css_class("dim-label")
             self.upd_lbl.set_text(f"Versión instalada: {VERSION}")
             upd.append(self.upd_lbl)
-            grid.attach(upd, 0, 3, 2, 1)
+            grid.attach(upd, 0, 4, 2, 1)
 
             # ---------- captura del atajo: teclas, botones del mouse y rueda
             kctrl = Gtk.EventControllerKey()
@@ -1348,6 +1418,16 @@ def run_gui():
             save_config(self.cfg)
             self.apply_bg()
 
+        # ---- zona de prueba
+        def on_test_press(self, _gesture, _n, _x, _y):
+            self.test_times.append(time.monotonic())
+            self.test_total += 1
+
+        def on_test_reset(self, _btn):
+            self.test_times.clear()
+            self.test_total = 0
+            self.test_peak = 0
+
         # ---- iniciar / detener
         def on_toggle(self, _btn):
             toggle("gui")
@@ -1365,7 +1445,7 @@ def run_gui():
             if active:
                 try:
                     total, rate = read_text(STATS_FILE, "0 0").split()
-                    real = f" · real: {float(rate):.0f}/s · {int(total)} clicks"
+                    real = f" · enviados: {float(rate):.0f}/s · {int(total)} clicks"
                 except Exception:
                     real = ""
                 self.status.set_text(f"Clickeando a {self.cfg['cps']} clicks/seg{real}")
@@ -1383,6 +1463,13 @@ def run_gui():
             else:
                 self.trigger_lbl.set_text("El atajo aún no se ha usado en esta sesión")
             self.listener_lbl.set_text(listener_status_text())
+            cutoff = time.monotonic() - 1.0
+            while self.test_times and self.test_times[0] < cutoff:
+                self.test_times.popleft()
+            rate_now = len(self.test_times)
+            self.test_peak = max(self.test_peak, rate_now)
+            self.test_lbl.set_text(f"Recibidos: {self.test_total}   ·   ahora: {rate_now}/s"
+                                   f"   ·   máximo: {self.test_peak}/s")
             return True
 
         # ---- actualizaciones
